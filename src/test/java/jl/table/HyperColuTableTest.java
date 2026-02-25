@@ -102,6 +102,10 @@ class HyperColuTableTest {
         executor.shutdownNow();
 
         assertEquals(threadCount * rowsPerThread, table.getRowCount());
+        long validRows = IntStream.range(0, table.getRowCount())
+                .filter(table::isValid)
+                .count();
+        assertEquals(table.getRowCount(), validRows, "并发写入后每一行都应被标记为有效");
     }
 
     @Test
