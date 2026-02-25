@@ -206,6 +206,7 @@ public class HyperColuTable implements AutoCloseable, Iterable<Row> {
     // OPTIMIZATION: Upgraded to StampedLock for optimistic reads.
     protected final StampedLock globalLock = new StampedLock();
     protected final StripedReadWriteLock stripedLock = new StripedReadWriteLock(STRIPE_COUNT);
+    private final Object[] validBitLocks = new Object[STRIPE_COUNT];
     private volatile boolean closed = false;
     public final boolean bloomEnabled;
 
@@ -215,6 +216,9 @@ public class HyperColuTable implements AutoCloseable, Iterable<Row> {
         this.bloomEnabled = enableBloom;
         this.bitWords = 16;
         this.validBits = new long[this.bitWords];
+        for (int i = 0; i < validBitLocks.length; i++) {
+            validBitLocks[i] = new Object();
+        }
     }
     // ====================== 构造器（兼容原 API）=====================
     public HyperColuTable(List<String> names) { this(names, null, false); }
@@ -351,6 +355,7 @@ public Object getCell(int row, int col) {
 }
 
     public void setCell(int row, int col, Object value) {
+        ensureOpen();
         long readLock = globalLock.readLock();
         try {
             Lock sl = stripedLock.writeLock(col);
@@ -448,15 +453,18 @@ public Object getCell(int row, int col) {
             System.arraycopy(validBits, 0, newValid, 0, bitWords);
             this.validBits = newValid;
             this.bitWords = newBitWords;
-            columnFamily.ensureBitWords(newBitWords);
+            columnFamily.ensureBitWords(newCapacity);
         }
     }
 
     protected void setValidBit(int row, boolean v) {
-        // This needs to be safe. The array access is safe if capacity is ensured.
-        // The bitwise operation is not atomic but on different bits for different rows, so it's fine.
-        if (v) validBits[row >>> 6] |= (1L << (row & 63));
-        else validBits[row >>> 6] &= ~(1L << (row & 63));
+        int word = row >>> 6;
+        long mask = 1L << (row & 63);
+        Object lock = validBitLocks[word % validBitLocks.length];
+        synchronized (lock) {
+            if (v) validBits[word] |= mask;
+            else validBits[word] &= ~mask;
+        }
     }
     public boolean isValid(int row) {
         return (validBits[row >>> 6] & (1L << (row & 63))) != 0;
@@ -483,18 +491,18 @@ public Object getCell(int row, int col) {
     public String toTableString(int maxRows) {
         TableSnapshot snap = snapshot();
 
-            if (getRowCount() < 1 ) return "[Empty Table]\n";
+            if (snap.getRowCount() < 1 ) return "[Empty Table]\n";
             int cols =snap.getColumnNames().size();
             int[] widths = new int[cols];
             for (int c = 0; c < cols; c++) widths[c] = snap.getColumnNames().get(c).length();
 
             List<List<String>> data = new ArrayList<>();
             int shown = 0;
-            for (int r = 0; r < rowCount.get() && shown < maxRows; r++) {
-                if (!isValid(r)) continue;
+            for (int r = 0; r < snap.getRowCount() && shown < maxRows; r++) {
+                if (!snap.isValid(r)) continue;
                 List<String> row = new ArrayList<>(cols);
                 for (int c = 0; c < cols; c++) {
-                    Object v = getCell(r, c);
+                    Object v = snap.getCell(r, c);
                     String s = v == null ? "NULL" : v.toString();
                     row.add(s);
                     widths[c] = Math.max(widths[c], s.length());
@@ -506,7 +514,7 @@ public Object getCell(int row, int col) {
             sb.append(sep).append(buildRow(snap.getColumnNames(), widths)).append(sep);
             for (List<String> r : data) sb.append(buildRow(r, widths));
             sb.append(sep);
-            int rem = getRowCount() - shown;
+            int rem = snap.getRowCount() - shown;
             if (rem > 0) sb.append("... (").append(rem).append(" more rows)\n");
             return sb.toString();
 
